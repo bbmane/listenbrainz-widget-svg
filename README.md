@@ -95,3 +95,6 @@ vercel dev
 
 Then create a `.env.local` file with `LASTFM_USERNAME` and `LASTFM_API_KEY`,
 and open `http://localhost:3000/api` in your browser.
+##
+
+Star this repo if it helped you :).
