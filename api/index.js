@@ -1,6 +1,13 @@
 const LISTENBRAINZ_API = 'https://api.listenbrainz.org/1';
 // MetaBrainz asks API clients to identify themselves with a descriptive User-Agent
 const USER_AGENT = 'ListenBrainz-NowPlaying-Widget/2.0 (serverless SVG widget)';
+const REQUEST_TIMEOUT_MS = 5000;
+
+// Every outgoing request gets a timeout, so one slow service can never
+// keep the whole widget hanging.
+function withTimeout(init = {}) {
+  return { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
+}
 
 export default async function handler(req, res) {
   const username = String(req.query.username || process.env.LISTENBRAINZ_USERNAME || '').trim();
@@ -39,19 +46,7 @@ export default async function handler(req, res) {
       displaySong = escapeXml(rawTrackName);
       trackUrl = pickTrackUrl(meta, username);
 
-      // 1. The cover ListenBrainz matched through MusicBrainz (Cover Art Archive)
-      const caaUrl = coverArtUrlFromMetadata(meta);
-      if (caaUrl) {
-        albumArtBase64 = await toBase64DataUri(caaUrl);
-      }
-
-      // 2. No mapped cover, or it failed to download: search iTunes / Deezer
-      if (!albumArtBase64) {
-        const foundArt = await findArtwork(rawArtistName, rawTrackName, rawAlbumName);
-        if (foundArt) {
-          albumArtBase64 = await toBase64DataUri(foundArt);
-        }
-      }
+      albumArtBase64 = await resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName);
     }
 
     // Offline, or nothing worked: locally generated placeholder (no
@@ -88,9 +83,9 @@ export default async function handler(req, res) {
 // if the user is not playing anything.
 async function fetchPlayingNow(username) {
   const url = `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/playing-now`;
-  const response = await fetch(url, {
+  const response = await fetch(url, withTimeout({
     headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-  });
+  }));
 
   if (response.status === 404) {
     const err = new Error(`ListenBrainz user "${username}" not found`);
@@ -150,6 +145,111 @@ function coverArtUrlFromMetadata(meta) {
   return null;
 }
 
+// Spotify track links, as sent by scrobblers in origin_url / spotify_id.
+const SPOTIFY_TRACK_RE = /^https:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?track\/[A-Za-z0-9]{22}/;
+const SPOTIFY_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
+
+function spotifyTrackUrl(meta) {
+  const info = meta.additional_info || {};
+  for (const candidate of [info.spotify_id, info.origin_url]) {
+    if (typeof candidate !== 'string') continue;
+    const link = candidate.match(SPOTIFY_TRACK_RE);
+    if (link) return link[0];
+    const uri = candidate.match(SPOTIFY_URI_RE);
+    if (uri) return `https://open.spotify.com/track/${uri[1]}`;
+  }
+  return null;
+}
+
+// Spotify's public oEmbed endpoint (no authentication) returns the album
+// art of a track — exactly the cover you see in the Spotify player.
+async function fetchSpotifyArtwork(trackUrl) {
+  try {
+    const url = `https://open.spotify.com/oembed?url=${encodeURIComponent(trackUrl)}`;
+    const response = await fetch(url, withTimeout({
+      headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+    }));
+    if (!response.ok) {
+      console.warn(`[Spotify] HTTP ${response.status} for "${trackUrl}"`);
+      return null;
+    }
+
+    const data = await response.json();
+    const thumb = data.thumbnail_url;
+    if (typeof thumb !== 'string' || !/^https:\/\//.test(thumb)) {
+      console.warn(`[Spotify] No thumbnail for "${trackUrl}"`);
+      return null;
+    }
+    return thumb;
+  } catch (err) {
+    console.warn(`[Spotify] Error for "${trackUrl}":`, err.message);
+    return null;
+  }
+}
+
+// Playing-now entries usually have no MusicBrainz mapping yet (ListenBrainz
+// computes it after a listen is saved), so ask the mapper directly.
+async function fetchMusicBrainzCoverUrl(artist, track, album) {
+  try {
+    const params = new URLSearchParams({
+      artist_name: artist,
+      recording_name: track,
+      metadata: 'true',
+      inc: 'release',
+    });
+    if (album) params.set('release_name', album);
+
+    const response = await fetch(`${LISTENBRAINZ_API}/metadata/lookup/?${params}`, withTimeout({
+      headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+    }));
+    if (!response.ok) {
+      console.warn(`[MusicBrainz lookup] HTTP ${response.status} for "${artist} - ${track}"`);
+      return null;
+    }
+
+    const data = await response.json();
+    const release = data.metadata && data.metadata.release;
+    if (release && UUID_RE.test(release.caa_release_mbid || '') && Number.isInteger(release.caa_id)) {
+      return `https://coverartarchive.org/release/${release.caa_release_mbid}/${release.caa_id}-250.jpg`;
+    }
+    if (UUID_RE.test(data.release_mbid || '')) {
+      return `https://coverartarchive.org/release/${data.release_mbid}/front-250`;
+    }
+
+    console.warn(`[MusicBrainz lookup] No release found for "${artist} - ${track}"`);
+    return null;
+  } catch (err) {
+    console.warn(`[MusicBrainz lookup] Error for "${artist} - ${track}":`, err.message);
+    return null;
+  }
+}
+
+// Tries every cover source in order of reliability and returns the first
+// one that actually downloads as a valid image (as a base64 data URI).
+async function resolveCover(meta, artist, track, album) {
+  const sources = [
+    // 1. The cover ListenBrainz already matched (Cover Art Archive)
+    async () => coverArtUrlFromMetadata(meta),
+    // 2. Spotify, when the scrobble comes from a Spotify track
+    async () => {
+      const link = spotifyTrackUrl(meta);
+      return link ? fetchSpotifyArtwork(link) : null;
+    },
+    // 3. Ask ListenBrainz to match the track to MusicBrainz / Cover Art Archive
+    () => fetchMusicBrainzCoverUrl(artist, track, album),
+    // 4. Search iTunes, then Deezer (by track, then by album)
+    () => findArtwork(artist, track, album),
+  ];
+
+  for (const getUrl of sources) {
+    const url = await getUrl();
+    if (!url) continue;
+    const dataUri = await toBase64DataUri(url);
+    if (dataUri) return dataUri;
+  }
+  return null;
+}
+
 function toCssColor(value) {
   // Accepts both CSS keywords (transparent, white, ...) and hex without #
   return /^[0-9a-fA-F]{3,8}$/.test(value) ? `#${value}` : value;
@@ -193,7 +293,7 @@ function cleanTrackForSearch(title) {
 async function fetchItunesArtwork(query, entity = 'song') {
   try {
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=${entity}&limit=1`;
-    const response = await fetch(url);
+    const response = await fetch(url, withTimeout());
     if (!response.ok) {
       console.warn(`[iTunes] HTTP ${response.status} for "${query}" (${entity})`);
       return null;
@@ -221,7 +321,7 @@ async function fetchItunesArtwork(query, entity = 'song') {
 async function fetchDeezerArtwork(query, type = 'track') {
   try {
     const url = `https://api.deezer.com/search/${type}?q=${encodeURIComponent(query)}&limit=1`;
-    const response = await fetch(url);
+    const response = await fetch(url, withTimeout());
     if (!response.ok) {
       console.warn(`[Deezer] HTTP ${response.status} for "${query}" (${type})`);
       return null;
@@ -306,9 +406,9 @@ async function toBase64DataUri(url) {
   try {
     if (!url) throw new Error('Empty URL');
 
-    const imgResponse = await fetch(url, {
+    const imgResponse = await fetch(url, withTimeout({
       headers: { 'User-Agent': USER_AGENT },
-    });
+    }));
 
     if (!imgResponse.ok) throw new Error(`HTTP ${imgResponse.status}`);
 
