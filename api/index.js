@@ -1,6 +1,9 @@
+const LISTENBRAINZ_API = 'https://api.listenbrainz.org/1';
+// MetaBrainz asks API clients to identify themselves with a descriptive User-Agent
+const USER_AGENT = 'ListenBrainz-NowPlaying-Widget/2.0 (serverless SVG widget)';
+
 export default async function handler(req, res) {
-  const username = req.query.username || process.env.LASTFM_USERNAME;
-  const apiKey = req.query.api_key || process.env.LASTFM_API_KEY;
+  const username = String(req.query.username || process.env.LISTENBRAINZ_USERNAME || '').trim();
 
   // Optional customization parameters, kittinan-style
   const backgroundColor = req.query.background_color || 'transparent';
@@ -12,41 +15,37 @@ export default async function handler(req, res) {
   const width = clampNumber(req.query.width, 460, 200, 1000);
   const height = clampNumber(req.query.height, 140, 80, 400);
 
-  if (!username || !apiKey) {
-    return sendErrorSvg(res, 'Missing parameters', backgroundColor, borderRadius);
+  if (!username) {
+    return sendErrorSvg(res, 'Missing username', backgroundColor, borderRadius);
   }
 
   try {
-    const response = await fetch(
-      `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user=${username}&api_key=${apiKey}&format=json&limit=1`
-    );
-    const data = await response.json();
+    // ListenBrainz exposes what a user is playing right now through a
+    // public endpoint: no API key or authentication needed to read it.
+    const meta = await fetchPlayingNow(username);
+    const isPlaying = !!meta;
 
-    if (!data.recenttracks || !data.recenttracks.track || data.recenttracks.track.length === 0) {
-      throw new Error('No track found');
-    }
-
-    const track = data.recenttracks.track[0];
-    const rawTrackName = track.name || 'Unknown';
-    const rawArtistName = track.artist['#text'] || 'Unknown artist';
-    const rawAlbumName = (track.album && track.album['#text']) || '';
-    const trackName = escapeXml(rawTrackName);
-    const artistName = escapeXml(rawArtistName);
-    const trackUrl = escapeXml(track.url || '#');
-
-    const isPlaying = !!(track['@attr'] && track['@attr'].nowplaying === 'true');
-
-    let albumArt = track.image && track.image[2] && track.image[2]['#text'];
     let albumArtBase64 = null;
+    let displayArtist = 'Offline';
+    let displaySong = 'Currently not playing';
+    let trackUrl = profileUrl(username);
 
     if (isPlaying) {
-      if (!isLastfmPlaceholder(albumArt)) {
-        albumArtBase64 = await toBase64DataUri(albumArt);
+      const rawTrackName = String(meta.track_name || 'Unknown');
+      const rawArtistName = String(meta.artist_name || 'Unknown artist');
+      const rawAlbumName = String(meta.release_name || '');
+
+      displayArtist = escapeXml(rawArtistName);
+      displaySong = escapeXml(rawTrackName);
+      trackUrl = pickTrackUrl(meta, username);
+
+      // 1. The cover ListenBrainz matched through MusicBrainz (Cover Art Archive)
+      const caaUrl = coverArtUrlFromMetadata(meta);
+      if (caaUrl) {
+        albumArtBase64 = await toBase64DataUri(caaUrl);
       }
 
-      // Either Last.fm had no image at all, or it gave us a URL that looked
-      // valid but failed to actually download (404, broken CDN entry, etc.)
-      // — either way, try the search fallbacks before giving up.
+      // 2. No mapped cover, or it failed to download: search iTunes / Deezer
       if (!albumArtBase64) {
         const foundArt = await findArtwork(rawArtistName, rawTrackName, rawAlbumName);
         if (foundArt) {
@@ -60,9 +59,6 @@ export default async function handler(req, res) {
     if (!albumArtBase64) {
       albumArtBase64 = fallbackCoverDataUri();
     }
-
-    const displayArtist = isPlaying ? artistName : 'Offline';
-    const displaySong = isPlaying ? trackName : 'Currently not playing';
 
     res.setHeader('Content-Type', 'image/svg+xml');
     res.setHeader('Cache-Control', 's-maxage=10, stale-while-revalidate=30');
@@ -79,12 +75,79 @@ export default async function handler(req, res) {
       albumArt: albumArtBase64,
       artistName: displayArtist,
       trackName: displaySong,
-      trackUrl,
+      trackUrl: escapeXml(trackUrl),
       isPlaying,
     }));
   } catch (err) {
-    sendErrorSvg(res, 'No track found', backgroundColor, borderRadius);
+    console.error('[Widget] Error:', err.message);
+    sendErrorSvg(res, err.userMessage || 'Something went wrong', backgroundColor, borderRadius);
   }
+}
+
+// Returns the track_metadata of the track being played right now, or null
+// if the user is not playing anything.
+async function fetchPlayingNow(username) {
+  const url = `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/playing-now`;
+  const response = await fetch(url, {
+    headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+  });
+
+  if (response.status === 404) {
+    const err = new Error(`ListenBrainz user "${username}" not found`);
+    err.userMessage = 'User not found';
+    throw err;
+  }
+  if (response.status === 429) {
+    const err = new Error('ListenBrainz rate limit hit');
+    err.userMessage = 'Rate limited, retry soon';
+    throw err;
+  }
+  if (!response.ok) {
+    throw new Error(`ListenBrainz HTTP ${response.status}`);
+  }
+
+  const data = await response.json();
+  const listen = data.payload && data.payload.listens && data.payload.listens[0];
+  return listen && listen.track_metadata ? listen.track_metadata : null;
+}
+
+function profileUrl(username) {
+  return `https://listenbrainz.org/user/${encodeURIComponent(username)}/`;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Where the cover (and the link behind it) should point. Only plain
+// http(s) URLs are accepted, so nothing odd can end up in the href.
+function pickTrackUrl(meta, username) {
+  const info = meta.additional_info || {};
+  const mapping = meta.mbid_mapping || {};
+
+  if (typeof info.origin_url === 'string' && /^https?:\/\//i.test(info.origin_url)) {
+    return info.origin_url;
+  }
+  if (UUID_RE.test(mapping.recording_mbid || '')) {
+    return `https://musicbrainz.org/recording/${mapping.recording_mbid}`;
+  }
+  return profileUrl(username);
+}
+
+// ListenBrainz matches listens to MusicBrainz releases, and the Cover Art
+// Archive hosts the covers for those releases.
+function coverArtUrlFromMetadata(meta) {
+  const mapping = meta.mbid_mapping || {};
+  const info = meta.additional_info || {};
+
+  if (UUID_RE.test(mapping.caa_release_mbid || '') && Number.isInteger(mapping.caa_id)) {
+    return `https://coverartarchive.org/release/${mapping.caa_release_mbid}/${mapping.caa_id}-250.jpg`;
+  }
+
+  const releaseMbid = mapping.release_mbid || info.release_mbid;
+  if (UUID_RE.test(releaseMbid || '')) {
+    return `https://coverartarchive.org/release/${releaseMbid}/front-250`;
+  }
+
+  return null;
 }
 
 function toCssColor(value) {
@@ -101,25 +164,15 @@ function clampNumber(value, fallback, min, max) {
   return Math.min(max, Math.max(min, n));
 }
 
-// Last.fm often returns this exact hash as the "cover art" when the track
-// actually has no image associated with it (very common with scrobbles
-// from Bandcamp/SoundCloud/local files). It should be treated as "no
-// image", not as a valid image to display.
-const LASTFM_PLACEHOLDER_HASH = '2a96cbd8b46e442fc41c2b86b821562f';
-
-function isLastfmPlaceholder(url) {
-  return !url || url.includes(LASTFM_PLACEHOLDER_HASH);
-}
-
 // Store catalogs often list a track without the "(feat. X)" / "[Remix]"
-// style annotations that Last.fm keeps, so searching with the raw title
+// style annotations that scrobblers keep, so searching with the raw title
 // can miss an otherwise perfectly findable track. Stripping that out
 // before searching noticeably improves the hit rate.
 function cleanArtistForSearch(artist) {
   if (!artist) return '';
   return artist
-    .replace(/\s*&\s*/g, ', ') 
-    .replace(/\s+feat\.?|ft\.?|with\s+/gi, ', ')
+    .replace(/\s*&\s*/g, ', ')
+    .replace(/\s+(feat\.?|ft\.?|with)\s+/gi, ', ')
     .replace(/[([][^)\]]*\b(remix|remaster(ed)?|live|edit|version)\b[^)\]]*[)\]]/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -135,8 +188,8 @@ function cleanTrackForSearch(title) {
     .trim();
 }
 
-// Fallback: if Last.fm has no real cover, try to fetch one from the
-// iTunes Search API (public, free, no API key required).
+// Fallback: try to fetch a cover from the iTunes Search API
+// (public, free, no API key required).
 async function fetchItunesArtwork(query, entity = 'song') {
   try {
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=${entity}&limit=1`;
@@ -192,8 +245,7 @@ async function fetchDeezerArtwork(query, type = 'track') {
 }
 
 // Tries, in order: iTunes and Deezer by track title, then — if the track
-// itself has no match — iTunes and Deezer by album name (Last.fm often
-// knows the album even when the track has no artwork, and album-level
+// itself has no match — iTunes and Deezer by album name (album-level
 // search succeeds more often for obscure/underground artists).
 async function findArtwork(artist, track, album) {
   const cleanArtist = cleanArtistForSearch(artist);
@@ -201,7 +253,7 @@ async function findArtwork(artist, track, album) {
   const cleanAlbum = album ? cleanTrackForSearch(album) : null;
 
   const trackQuery = `${cleanArtist} ${cleanTrack}`.trim();
-  
+
   const byTrack =
     (await fetchItunesArtwork(trackQuery, 'song')) ||
     (await fetchDeezerArtwork(trackQuery, 'track'));
@@ -222,21 +274,17 @@ async function findArtwork(artist, track, album) {
 // embedded directly inside the SVG instead of being an external link
 // (useful for sites like AniList that block images from third-party
 // domains).
-// Some CDNs (Bandcamp's included) occasionally respond with a
-// content-type header that claims to be an image while the body is
-// actually an error page or truncated data. Trusting the header alone
-// can embed corrupt bytes that show up as a broken-image icon in the
-// browser. Checking the real magic bytes at the start of the file is a
-// much more reliable signal than the header.
+// Some CDNs occasionally respond with a content-type header that claims to
+// be an image while the body is actually an error page or truncated data.
+// Trusting the header alone can embed corrupt bytes that show up as a
+// broken-image icon in the browser, so the real file signature is checked.
 function detectImageMimeType(buffer) {
   if (buffer.length < 500) return null; // too small to be a real cover, likely an error page or a truncated stub
 
   const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
   if (isJpeg) {
     // JPEGs must end with an End Of Image marker (FF D9). If it's
-    // missing, the download was cut short mid-transfer — the start
-    // decodes fine but the image is corrupt/incomplete, which is
-    // exactly what shows up as a broken-image icon in the browser.
+    // missing, the download was cut short mid-transfer.
     const lastTwo = buffer.subarray(-2);
     const hasEoiMarker = lastTwo[0] === 0xff && lastTwo[1] === 0xd9;
     return hasEoiMarker ? 'image/jpeg' : null;
@@ -259,7 +307,7 @@ async function toBase64DataUri(url) {
     if (!url) throw new Error('Empty URL');
 
     const imgResponse = await fetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; LastfmWidget/1.0)' },
+      headers: { 'User-Agent': USER_AGENT },
     });
 
     if (!imgResponse.ok) throw new Error(`HTTP ${imgResponse.status}`);
@@ -308,7 +356,7 @@ function buildSvg({ width, height, backgroundColor, borderRadius, barColor, text
 
   return `
     <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-labelledby="cardTitle" role="img">
-      <title id="cardTitle">Now playing on Last.fm</title>
+      <title id="cardTitle">Now playing on ListenBrainz</title>
       <foreignObject width="${width}" height="${height}">
         <style>
           * { box-sizing: border-box; }
@@ -446,7 +494,7 @@ function sendErrorSvg(res, message, backgroundColor, borderRadius) {
           width: 340px; height: 100px; background-color: ${toCssColor(backgroundColor)};
           border-radius: ${borderRadius}px; display: flex; align-items: center;
           justify-content: center; color: #ff5555; font-size: 14px; box-sizing: border-box;">
-          ${message}
+          ${escapeXml(message)}
         </div>
       </foreignObject>
     </svg>
@@ -454,7 +502,7 @@ function sendErrorSvg(res, message, backgroundColor, borderRadius) {
 }
 
 function escapeXml(unsafe) {
-  return unsafe.replace(/[<>&'"]/g, function (c) {
+  return String(unsafe).replace(/[<>&'"]/g, function (c) {
     switch (c) {
       case '<': return '&lt;';
       case '>': return '&gt;';
