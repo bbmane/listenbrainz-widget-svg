@@ -31,6 +31,7 @@ export default async function handler(req, res) {
     // public endpoint: no API key or authentication needed to read it.
     const meta = await fetchPlayingNow(username);
     const isPlaying = !!meta;
+    const trace = [];
 
     let albumArtBase64 = null;
     let displayArtist = 'Offline';
@@ -46,7 +47,21 @@ export default async function handler(req, res) {
       displaySong = escapeXml(rawTrackName);
       trackUrl = pickTrackUrl(meta, username);
 
-      albumArtBase64 = await resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName);
+      albumArtBase64 = await resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName, trace);
+    }
+
+    // ?debug=1 shows what ListenBrainz reports and how the cover was (or
+    // wasn't) found, instead of the image. It only echoes data that is
+    // already public on the user's ListenBrainz profile.
+    if (req.query.debug === '1') {
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(200).send(JSON.stringify({
+        is_playing: isPlaying,
+        track_metadata: meta,
+        cover_found: !!albumArtBase64,
+        cover_trace: trace,
+      }, null, 2));
     }
 
     // Offline, or nothing worked: locally generated placeholder (no
@@ -145,46 +160,148 @@ function coverArtUrlFromMetadata(meta) {
   return null;
 }
 
-// Spotify track links, as sent by scrobblers in origin_url / spotify_id.
+// ---------------------------------------------------------------------------
+// Cover from the page the music is playing from.
+// Scrobblers such as Web Scrobbler send an `origin_url` (the Bandcamp /
+// Spotify / SoundCloud / YouTube page of the track), so the cover can be
+// read straight from the source instead of being guessed from a catalog.
+// Only a short list of well-known hosts is ever contacted, because the
+// URL comes from data submitted by a scrobbler.
+// ---------------------------------------------------------------------------
 const SPOTIFY_TRACK_RE = /^https:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?track\/[A-Za-z0-9]{22}/;
 const SPOTIFY_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
+const OG_HOSTS = ['bandcamp.com', 'deezer.com', 'tidal.com'];
+const YOUTUBE_HOSTS = ['youtube.com', 'youtu.be'];
 
-function spotifyTrackUrl(meta) {
+function hostMatches(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+// A plain https URL with a real hostname (no IPs, no localhost/internal names)
+function publicHttpsUrl(value) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== 'https:') return null;
+    if (!host.includes('.') || host.endsWith('.local') || host.endsWith('.internal')) return null;
+    if (/^[\d.]+$/.test(host) || host.includes(':')) return null; // IPv4 / IPv6 literals
+    return url;
+  } catch (err) {
+    return null;
+  }
+}
+
+// Works out which service the track is playing from: { kind, url } or null
+function sourceLinkFromMetadata(meta) {
   const info = meta.additional_info || {};
+
   for (const candidate of [info.spotify_id, info.origin_url]) {
     if (typeof candidate !== 'string') continue;
     const link = candidate.match(SPOTIFY_TRACK_RE);
-    if (link) return link[0];
+    if (link) return { kind: 'spotify', url: link[0] };
     const uri = candidate.match(SPOTIFY_URI_RE);
-    if (uri) return `https://open.spotify.com/track/${uri[1]}`;
+    if (uri) return { kind: 'spotify', url: `https://open.spotify.com/track/${uri[1]}` };
   }
+
+  const url = publicHttpsUrl(info.origin_url);
+  if (!url) return null;
+  const host = url.hostname.toLowerCase();
+
+  if (hostMatches(host, 'soundcloud.com')) return { kind: 'soundcloud', url: url.href };
+  if (YOUTUBE_HOSTS.some((domain) => hostMatches(host, domain))) return { kind: 'youtube', url: url.href };
+  if (OG_HOSTS.some((domain) => hostMatches(host, domain))) return { kind: 'page', url: url.href };
   return null;
 }
 
 // Spotify's public oEmbed endpoint (no authentication) returns the album
 // art of a track — exactly the cover you see in the Spotify player.
-async function fetchSpotifyArtwork(trackUrl) {
+async function fetchOembedThumbnail(endpoint, trackUrl, label) {
   try {
-    const url = `https://open.spotify.com/oembed?url=${encodeURIComponent(trackUrl)}`;
+    const url = `${endpoint}${endpoint.includes('?') ? '&' : '?'}url=${encodeURIComponent(trackUrl)}`;
     const response = await fetch(url, withTimeout({
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
     }));
     if (!response.ok) {
-      console.warn(`[Spotify] HTTP ${response.status} for "${trackUrl}"`);
+      console.warn(`[${label}] oEmbed HTTP ${response.status} for "${trackUrl}"`);
       return null;
     }
 
     const data = await response.json();
-    const thumb = data.thumbnail_url;
-    if (typeof thumb !== 'string' || !/^https:\/\//.test(thumb)) {
-      console.warn(`[Spotify] No thumbnail for "${trackUrl}"`);
+    const thumb = publicHttpsUrl(data.thumbnail_url);
+    if (!thumb) {
+      console.warn(`[${label}] oEmbed had no thumbnail for "${trackUrl}"`);
       return null;
     }
-    return thumb;
+    return thumb.href;
   } catch (err) {
-    console.warn(`[Spotify] Error for "${trackUrl}":`, err.message);
+    console.warn(`[${label}] oEmbed error for "${trackUrl}":`, err.message);
     return null;
   }
+}
+
+// Reads the og:image (the share picture) of a track page, e.g. on Bandcamp
+function extractOgImage(html) {
+  const tags = html.match(/<meta\b[^>]*>/gi) || [];
+  for (const tag of tags) {
+    if (!/(?:property|name)=["']og:image["']/i.test(tag)) continue;
+    const content = tag.match(/content=["']([^"']+)["']/i);
+    if (content) return content[1].replace(/&amp;/g, '&');
+  }
+  return null;
+}
+
+async function fetchOgImage(pageUrl) {
+  try {
+    const response = await fetch(pageUrl, withTimeout({
+      headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' },
+    }));
+    if (!response.ok) {
+      console.warn(`[Source page] HTTP ${response.status} for "${pageUrl}"`);
+      return null;
+    }
+
+    // A redirect must not lead us outside the hosts we trust
+    const finalHost = new URL(response.url || pageUrl).hostname.toLowerCase();
+    if (!OG_HOSTS.some((domain) => hostMatches(finalHost, domain))) {
+      console.warn(`[Source page] Redirected to untrusted host "${finalHost}"`);
+      return null;
+    }
+
+    const html = (await response.text()).slice(0, 500000);
+    const image = publicHttpsUrl(extractOgImage(html));
+    if (!image) {
+      console.warn(`[Source page] No og:image found on "${pageUrl}"`);
+      return null;
+    }
+    return image.href;
+  } catch (err) {
+    console.warn(`[Source page] Error for "${pageUrl}":`, err.message);
+    return null;
+  }
+}
+
+function fetchSourceArtwork(link) {
+  if (link.kind === 'spotify') {
+    return fetchOembedThumbnail('https://open.spotify.com/oembed', link.url, 'Spotify');
+  }
+  if (link.kind === 'soundcloud') {
+    return fetchOembedThumbnail('https://soundcloud.com/oembed?format=json', link.url, 'SoundCloud');
+  }
+  if (link.kind === 'page') {
+    return fetchOgImage(link.url);
+  }
+  return Promise.resolve(null);
+}
+
+// YouTube only offers a video frame, not the album cover, so it is used as
+// a last resort. For "Topic" / art-track uploads the frame IS the cover.
+function youtubeThumbnailUrl(link) {
+  if (!link || link.kind !== 'youtube') return null;
+  const url = new URL(link.url);
+  const id = url.hostname.toLowerCase() === 'youtu.be'
+    ? url.pathname.slice(1)
+    : url.searchParams.get('v');
+  return /^[A-Za-z0-9_-]{11}$/.test(id || '') ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : null;
 }
 
 // Playing-now entries usually have no MusicBrainz mapping yet (ListenBrainz
@@ -226,25 +343,31 @@ async function fetchMusicBrainzCoverUrl(artist, track, album) {
 
 // Tries every cover source in order of reliability and returns the first
 // one that actually downloads as a valid image (as a base64 data URI).
-async function resolveCover(meta, artist, track, album) {
+// `trace` collects what happened at each step (used by ?debug=1).
+async function resolveCover(meta, artist, track, album, trace = []) {
+  const link = sourceLinkFromMetadata(meta);
+
   const sources = [
     // 1. The cover ListenBrainz already matched (Cover Art Archive)
-    async () => coverArtUrlFromMetadata(meta),
-    // 2. Spotify, when the scrobble comes from a Spotify track
-    async () => {
-      const link = spotifyTrackUrl(meta);
-      return link ? fetchSpotifyArtwork(link) : null;
-    },
+    ['listenbrainz-mapping', async () => coverArtUrlFromMetadata(meta)],
+    // 2. The page the track is playing from (Spotify, Bandcamp, SoundCloud...)
+    ['source-page', async () => (link ? fetchSourceArtwork(link) : null)],
     // 3. Ask ListenBrainz to match the track to MusicBrainz / Cover Art Archive
-    () => fetchMusicBrainzCoverUrl(artist, track, album),
+    ['musicbrainz-lookup', () => fetchMusicBrainzCoverUrl(artist, track, album)],
     // 4. Search iTunes, then Deezer (by track, then by album)
-    () => findArtwork(artist, track, album),
+    ['itunes-deezer', () => findArtwork(artist, track, album)],
+    // 5. Last resort: the YouTube video thumbnail
+    ['youtube-thumbnail', async () => youtubeThumbnailUrl(link)],
   ];
 
-  for (const getUrl of sources) {
+  for (const [name, getUrl] of sources) {
     const url = await getUrl();
-    if (!url) continue;
+    if (!url) {
+      trace.push({ source: name, result: 'nothing found' });
+      continue;
+    }
     const dataUri = await toBase64DataUri(url);
+    trace.push({ source: name, url, result: dataUri ? 'used' : 'download failed' });
     if (dataUri) return dataUri;
   }
   return null;
