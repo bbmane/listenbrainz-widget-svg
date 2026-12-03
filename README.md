@@ -22,16 +22,17 @@ show music playing from Spotify, Bandcamp, YouTube, etc. through a scrobbler.
 - Album art is embedded as base64 directly inside the SVG, so it still
   loads on sites that block external image domains (e.g. AniList)
 - Covers are looked up from several sources, in order: the Cover Art Archive
-  (via ListenBrainz's MusicBrainz matching), the Spotify cover when the track
-  comes from Spotify, a MusicBrainz lookup by artist and title, and finally
-  iTunes and Deezer (by track, then by album). Useful for niche/underground
-  artists and scrobbles from Bandcamp/SoundCloud
+  (via ListenBrainz's MusicBrainz matching), the page the track is playing
+  from (Spotify, Bandcamp, SoundCloud, Deezer, Tidal — taken from the link your
+  scrobbler sends), a MusicBrainz lookup by artist and title, iTunes and Deezer
+  (by track, then by album), and finally a YouTube thumbnail. Useful for
+  niche/underground artists
 - No API key needed, and fully self-hosted on your own free Vercel
   account — no third-party service holding your data
 
 ## Live example
 
-[<img src='https://lastfm-widget-svg.vercel.app/api?text_color=f0f6fc&bar_color=f0f6fc'> ](https://www.last.fm/user/bbmane/)
+[<img src='https://lastfm-widget-svg.vercel.app/api'> ](https://listenbrainz.org/user/bbmane/)
 
 ## Prerequisites
 
@@ -87,6 +88,14 @@ These are only useful if you want to override something on the fly.
 | `font_size`        | `17`          | Track title size in px (10–40), the artist is slightly larger |
 | `width`            | `460`         | Card width in px (200–1000)                              |
 | `height`           | `140`         | Card height in px (80–400), the cover scales with it     |
+
+## Troubleshooting the cover
+
+Add `?debug=1` to the widget URL (e.g. `https://your-project.vercel.app/api?debug=1`)
+while a track is playing. Instead of the image you get a JSON with what
+ListenBrainz reports for the current track and which cover source was tried,
+used or failed. It only shows data that is already public on your ListenBrainz
+profile.
 
 ## How "now playing" works
 
