@@ -11,13 +11,13 @@ export const NOW_KEY = 'widget:now';
 // Last event received from the extension, only used by ?debug=1
 export const LAST_EVENT_KEY = 'widget:last-event';
 // After a "paused" event the widget keeps saying "not playing" for this long
-// (and does not ask ListenBrainz, which would still report the paused track).
+// before the stored state expires on its own.
 export const PAUSED_TTL_SEC = 180;
 
 let client = null;
 
-// Returns a Redis client, or null if no store is configured. The widget
-// treats null as "no webhook data" and keeps working through ListenBrainz.
+// Returns a Redis client, or null if no store is configured. Without a store
+// the widget has nothing to show and answers with an error card.
 export function getRedis() {
   if (client) return client;
 
