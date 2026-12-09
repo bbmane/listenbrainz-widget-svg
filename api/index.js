@@ -1,12 +1,24 @@
 const LISTENBRAINZ_API = 'https://api.listenbrainz.org/1';
 // MetaBrainz asks API clients to identify themselves with a descriptive User-Agent
 const USER_AGENT = 'ListenBrainz-NowPlaying-Widget/2.0 (serverless SVG widget)';
-const REQUEST_TIMEOUT_MS = 5000;
+const REQUEST_TIMEOUT_MS = 3000;
+// After this many ms since the request started, no new cover source is tried
+// and the widget answers with what it has. Image proxies (GitHub's camo,
+// browsers) give up on slow images, which shows up as a broken image.
+const COVER_BUDGET_MS = 5000;
+// The playing-now call gets a tighter timeout because it is tried twice.
+const PLAYING_NOW_TIMEOUT_MS = 2500;
+// If ListenBrainz fails, the last track that was read successfully is shown
+// for up to this long (about one song) instead of the last.fm card.
+const STALE_MAX_AGE_MS = 3 * 60 * 1000;
+// Last successfully read track per user, kept in the memory of the serverless
+// instance. Best effort only: a cold start or another instance starts empty.
+const lastGood = new Map();
 
 // Every outgoing request gets a timeout, so one slow service can never
 // keep the whole widget hanging.
-function withTimeout(init = {}) {
-  return { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
+function withTimeout(init = {}, ms = REQUEST_TIMEOUT_MS) {
+  return { ...init, signal: AbortSignal.timeout(ms) };
 }
 
 export default async function handler(req, res) {
@@ -32,6 +44,8 @@ export default async function handler(req, res) {
     return sendErrorSvg(res, 'Missing username', backgroundColor, borderRadius);
   }
 
+  const startedAt = Date.now();
+
   try {
     // ListenBrainz exposes what a user is playing right now through a
     // public endpoint: no API key or authentication needed to read it.
@@ -53,7 +67,9 @@ export default async function handler(req, res) {
       displaySong = escapeXml(rawTrackName);
       trackUrl = pickTrackUrl(meta, username);
 
-      albumArtBase64 = await resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName, trace);
+      albumArtBase64 = await resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName, trace, {
+        startedAt,
+      });
     }
 
     // ?debug=1 shows what ListenBrainz reports and how the cover was (or
@@ -63,6 +79,7 @@ export default async function handler(req, res) {
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-store');
       return res.status(200).send(JSON.stringify({
+        elapsed_ms: Date.now() - startedAt,
         is_playing: isPlaying,
         track_metadata: meta,
         cover_found: !!albumArtBase64,
@@ -74,6 +91,10 @@ export default async function handler(req, res) {
     // network involved, can never fail).
     if (!albumArtBase64) {
       albumArtBase64 = fallbackCoverDataUri();
+    }
+
+    if (isPlaying) {
+      lastGood.set(username, { meta, albumArt: albumArtBase64, trackUrl, at: Date.now() });
     }
 
     res.setHeader('Content-Type', 'image/svg+xml');
@@ -107,8 +128,32 @@ export default async function handler(req, res) {
         error_message: err.message,
         error_cause: err.cause ? String(err.cause.code || err.cause.message || err.cause) : null,
         listenbrainz_failure: !!err.upstream,
+        has_recent_cached_track: !!(lastGood.get(username) && Date.now() - lastGood.get(username).at < STALE_MAX_AGE_MS),
         would_show_lastfm_fallback: !!(lastfmUser && err.upstream),
       }, null, 2));
+    }
+
+    // ListenBrainz failed but a track was read successfully a moment ago:
+    // keep showing it instead of an error/fallback card.
+    const cached = lastGood.get(username);
+    if (err.upstream && cached && Date.now() - cached.at < STALE_MAX_AGE_MS) {
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Cache-Control', 's-maxage=10');
+      return res.status(200).send(buildSvg({
+        width,
+        height,
+        backgroundColor,
+        borderRadius,
+        barColor,
+        textColor,
+        coverRadius,
+        fontSize,
+        albumArt: cached.albumArt,
+        artistName: escapeXml(String(cached.meta.artist_name || 'Unknown artist')),
+        trackName: escapeXml(String(cached.meta.track_name || 'Unknown')),
+        trackUrl: escapeXml(cached.trackUrl),
+        isPlaying: true,
+      }));
     }
 
     // Only a genuine ListenBrainz failure (down, timeout, 429, 5xx) falls
@@ -136,22 +181,31 @@ export default async function handler(req, res) {
 // Returns the track_metadata of the track being played right now, or null
 // if the user is not playing anything.
 async function fetchPlayingNow(username) {
-  try {
-    return await fetchPlayingNowRaw(username);
-  } catch (err) {
-    // Timeouts, network errors, 429, 5xx, broken JSON from an overloaded
-    // proxy... all mean "ListenBrainz isn't answering properly". Only a
-    // 404 (wrong username) is a configuration problem rather than an outage.
-    if (err.userMessage !== 'User not found') err.upstream = true;
-    throw err;
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return await fetchPlayingNowRaw(username);
+    } catch (err) {
+      lastErr = err;
+      // 404 (wrong user) and 429 (rate limit) are definitive answers:
+      // retrying won't help, and for 429 it would only make things worse.
+      if (err.userMessage) break;
+      if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   }
+
+  // Timeouts, network errors, 5xx, broken JSON from an overloaded proxy,
+  // 429... all mean "ListenBrainz isn't answering properly". Only a 404
+  // (wrong username) is a configuration problem rather than an outage.
+  if (lastErr.userMessage !== 'User not found') lastErr.upstream = true;
+  throw lastErr;
 }
 
 async function fetchPlayingNowRaw(username) {
   const url = `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/playing-now`;
   const response = await fetch(url, withTimeout({
     headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-  }));
+  }, PLAYING_NOW_TIMEOUT_MS));
 
   if (response.status === 404) {
     const err = new Error(`ListenBrainz user "${username}" not found`);
@@ -399,7 +453,7 @@ async function fetchMusicBrainzCoverUrl(artist, track, album) {
 // Tries every cover source in order of reliability and returns the first
 // one that actually downloads as a valid image (as a base64 data URI).
 // `trace` collects what happened at each step (used by ?debug=1).
-async function resolveCover(meta, artist, track, album, trace = []) {
+async function resolveCover(meta, artist, track, album, trace = [], { startedAt = Date.now() } = {}) {
   const link = sourceLinkFromMetadata(meta);
 
   const sources = [
@@ -416,6 +470,10 @@ async function resolveCover(meta, artist, track, album, trace = []) {
   ];
 
   for (const [name, getUrl] of sources) {
+    if (Date.now() - startedAt > COVER_BUDGET_MS) {
+      trace.push({ source: name, result: 'skipped (time budget spent)' });
+      continue;
+    }
     const url = await getUrl();
     if (!url) {
       trace.push({ source: name, result: 'nothing found' });
@@ -644,7 +702,7 @@ function sendLastfmFallbackSvg(res, opts) {
     fontSize: opts.fontSize,
     albumArt: lastfmCoverDataUri(),
     artistName: 'Visit last.fm',
-    trackName: "See recently played tracks",
+    trackName: 'See recently played tracks',
     trackUrl: escapeXml(lastfmProfileUrl(opts.lastfmUser)),
     isPlaying: false,
     title: 'Listening activity on last.fm',
