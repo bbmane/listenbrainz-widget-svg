@@ -12,6 +12,12 @@ function withTimeout(init = {}) {
 export default async function handler(req, res) {
   const username = String(req.query.username || process.env.LISTENBRAINZ_USERNAME || '').trim();
 
+  // last.fm profile used for the fallback card shown when ListenBrainz is
+  // down. By default it's the same name as the ListenBrainz user, so nothing
+  // needs to be configured. Only set ?lastfm_username=... (or LASTFM_USERNAME)
+  // if the two accounts have different names.
+  const lastfmUser = String(req.query.lastfm_username || process.env.LASTFM_USERNAME || username).trim();
+
   // Optional customization parameters, kittinan-style
   const backgroundColor = req.query.background_color || 'transparent';
   const borderRadius = req.query.border_radius || '12';
@@ -90,6 +96,24 @@ export default async function handler(req, res) {
     }));
   } catch (err) {
     console.error('[Widget] Error:', err.message);
+
+    // "User not found" is a configuration mistake, so it stays visible.
+    // Everything else (service down, timeout, 429, 5xx) falls back to a
+    // friendly card that points to last.fm, if a last.fm user is configured.
+    if (lastfmUser && err.userMessage !== 'User not found') {
+      return sendLastfmFallbackSvg(res, {
+        width,
+        height,
+        backgroundColor,
+        borderRadius,
+        barColor,
+        textColor,
+        coverRadius,
+        fontSize,
+        lastfmUser,
+      });
+    }
+
     sendErrorSvg(res, err.userMessage || 'Something went wrong', backgroundColor, borderRadius);
   }
 }
@@ -123,6 +147,10 @@ async function fetchPlayingNow(username) {
 
 function profileUrl(username) {
   return `https://listenbrainz.org/user/${encodeURIComponent(username)}/`;
+}
+
+function lastfmProfileUrl(username) {
+  return `https://www.last.fm/user/${encodeURIComponent(username)}`;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -556,6 +584,45 @@ function fallbackCoverDataUri() {
   return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
 }
 
+// Red "last.fm" placeholder cover, used by the fallback card when
+// ListenBrainz is unreachable. Generated locally: no network involved.
+function lastfmCoverDataUri() {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+    <rect width="200" height="200" fill="#d51007"/>
+    <text x="100" y="112" text-anchor="middle"
+          font-family="Helvetica, Arial, sans-serif" font-size="40"
+          font-weight="700" fill="#ffffff">last.fm</text>
+  </svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
+}
+
+// Friendly card shown instead of "Something went wrong" when ListenBrainz
+// is down: same look as the normal widget, but pointing to last.fm.
+function sendLastfmFallbackSvg(res, opts) {
+  res.setHeader('Content-Type', 'image/svg+xml');
+  // Short cache: don't hammer a service that is struggling, but recover
+  // quickly once it's back up. Status stays 200 on purpose, because GitHub's
+  // image proxy (camo) refuses to display images served with error codes.
+  res.setHeader('Cache-Control', 's-maxage=60, stale-while-revalidate=120');
+
+  res.status(200).send(buildSvg({
+    width: opts.width,
+    height: opts.height,
+    backgroundColor: opts.backgroundColor,
+    borderRadius: opts.borderRadius,
+    barColor: opts.barColor,
+    textColor: opts.textColor,
+    coverRadius: opts.coverRadius,
+    fontSize: opts.fontSize,
+    albumArt: lastfmCoverDataUri(),
+    artistName: 'Visit last.fm',
+    trackName: "ListenBrainz is down, see what I'm listening to there",
+    trackUrl: escapeXml(lastfmProfileUrl(opts.lastfmUser)),
+    isPlaying: false,
+    title: 'Listening activity on last.fm',
+  }));
+}
+
 // The reference layout (460x140) uses a 100px cover. Scaling coverSize
 // proportionally to height keeps that same ratio at other sizes, while
 // clamping it so it never overflows the card's padding or shrinks into
@@ -570,7 +637,7 @@ function computeCoverSize(height) {
   return Math.max(40, Math.min(scaled, maxAllowed));
 }
 
-function buildSvg({ width, height, backgroundColor, borderRadius, barColor, textColor, coverRadius, fontSize, albumArt, artistName, trackName, trackUrl, isPlaying }) {
+function buildSvg({ width, height, backgroundColor, borderRadius, barColor, textColor, coverRadius, fontSize, albumArt, artistName, trackName, trackUrl, isPlaying, title = 'Now playing on ListenBrainz' }) {
   const coverSize = computeCoverSize(height);
   const barsHtml = generateBars(60);
   const bgColor = toCssColor(backgroundColor);
@@ -579,7 +646,7 @@ function buildSvg({ width, height, backgroundColor, borderRadius, barColor, text
 
   return `
     <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-labelledby="cardTitle" role="img">
-      <title id="cardTitle">Now playing on ListenBrainz</title>
+      <title id="cardTitle">${escapeXml(title)}</title>
       <foreignObject width="${width}" height="${height}">
         <style>
           * { box-sizing: border-box; }
