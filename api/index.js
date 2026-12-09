@@ -1,3 +1,5 @@
+import { getRedis, NOW_KEY, LAST_EVENT_KEY } from './_store.js';
+
 const LISTENBRAINZ_API = 'https://api.listenbrainz.org/1';
 // MetaBrainz asks API clients to identify themselves with a descriptive User-Agent
 const USER_AGENT = 'ListenBrainz-NowPlaying-Widget/2.0 (serverless SVG widget)';
@@ -15,6 +17,12 @@ const COVER_DEADLINE_MS = 9000;
 // If ListenBrainz fails, the last track that was read successfully is shown
 // for up to this long (about one song) instead of the last.fm card.
 const STALE_MAX_AGE_MS = 3 * 60 * 1000;
+// Reading the webhook state must be quick: if Redis is slow, the widget
+// just goes on with ListenBrainz.
+const REDIS_TIMEOUT_MS = 2000;
+// Covers bigger than this are skipped (they bloat the SVG and GitHub's
+// image proxy may refuse them). The next cover source is tried instead.
+const MAX_COVER_BYTES = 700 * 1024;
 // Last successfully read track per user, kept in the memory of the serverless
 // instance. Best effort only: a cold start or another instance starts empty.
 const lastGood = new Map();
@@ -27,6 +35,11 @@ function withTimeout(init = {}, ms = REQUEST_TIMEOUT_MS) {
 
 export default async function handler(req, res) {
   const username = String(req.query.username || process.env.LISTENBRAINZ_USERNAME || '').trim();
+
+  // The webhook only ever carries the owner's own tracks, so it is used only
+  // when the requested user is the one configured in LISTENBRAINZ_USERNAME.
+  const ownerUsername = String(process.env.LISTENBRAINZ_USERNAME || '').trim();
+  const isOwner = !!ownerUsername && username === ownerUsername;
 
   // last.fm profile used for the fallback card shown when ListenBrainz is
   // down. By default it's the same name as the ListenBrainz user, so nothing
@@ -51,9 +64,31 @@ export default async function handler(req, res) {
   const startedAt = Date.now();
 
   try {
-    // ListenBrainz exposes what a user is playing right now through a
-    // public endpoint: no API key or authentication needed to read it.
-    const meta = await fetchPlayingNow(username);
+    // 1. The browser extension (through the webhook) knows what is playing
+    //    the moment it starts, so it is asked first. Any problem with it
+    //    (no Redis, timeout, nothing stored) just means "no answer".
+    const webhookState = isOwner ? await readWebhookState() : null;
+
+    let meta = null;
+    let webhookArt = null;
+    let source = 'listenbrainz';
+
+    if (webhookState && webhookState.state === 'playing') {
+      meta = metaFromWebhook(webhookState);
+      webhookArt = webhookState.art || null;
+      source = 'webhook';
+    } else if (webhookState && webhookState.state === 'paused') {
+      // Paused in the browser: show "not playing" right away. ListenBrainz
+      // would still report the track for a while, so it isn't asked.
+      meta = null;
+      source = 'webhook-paused';
+    } else {
+      // 2. Nothing from the webhook (mobile scrobbler, extension closed,
+      //    webhook not set up...): ListenBrainz exposes what a user is
+      //    playing right now through a public endpoint, no API key needed.
+      meta = await fetchPlayingNow(username);
+    }
+
     const isPlaying = !!meta;
     const trace = [];
 
@@ -73,20 +108,26 @@ export default async function handler(req, res) {
 
       const coverTimeLeft = Math.max(0, COVER_DEADLINE_MS - (Date.now() - startedAt));
       albumArtBase64 = await Promise.race([
-        resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName, trace, { startedAt }),
+        resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName, trace, { startedAt, artUrl: webhookArt }),
         new Promise((resolve) => setTimeout(() => resolve(null), coverTimeLeft)),
       ]);
     }
 
-    // ?debug=1 shows what ListenBrainz reports and how the cover was (or
-    // wasn't) found, instead of the image. It only echoes data that is
-    // already public on the user's ListenBrainz profile.
+    // ?debug=1 shows what the webhook / ListenBrainz report and how the
+    // cover was (or wasn't) found, instead of the image. It only echoes
+    // data that is already public on the user's ListenBrainz profile, plus
+    // the track currently stored by the webhook.
     if (req.query.debug === '1') {
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-store');
       return res.status(200).send(JSON.stringify({
         elapsed_ms: Date.now() - startedAt,
+        source,
         is_playing: isPlaying,
+        is_owner: isOwner,
+        redis_configured: !!getRedis(),
+        webhook_state: webhookState,
+        last_webhook_event: isOwner ? await readLastWebhookEvent() : null,
         track_metadata: meta,
         cover_found: !!albumArtBase64,
         cover_trace: trace,
@@ -186,6 +227,57 @@ export default async function handler(req, res) {
 
     sendErrorSvg(res, err.userMessage || 'Something went wrong', backgroundColor, borderRadius);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Track reported by the browser extension (Web Scrobbler webhook).
+// api/webhook.js stores it in Redis; here it is read back and reshaped like
+// a ListenBrainz track_metadata object, so the rest of the widget (track
+// link, cover lookup...) works exactly the same for both sources.
+// ---------------------------------------------------------------------------
+function withDeadline(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Returns the stored state if it exists and hasn't expired, otherwise null.
+// It never throws: a broken or missing Redis must not break the widget.
+async function readWebhookState() {
+  const redis = getRedis();
+  if (!redis) return null;
+
+  try {
+    const state = await withDeadline(redis.get(NOW_KEY), REDIS_TIMEOUT_MS);
+    if (state && typeof state === 'object' && Number(state.expiresAt) > Date.now()) return state;
+    return null;
+  } catch (err) {
+    console.warn('[Webhook state] Read failed:', err.message);
+    return null;
+  }
+}
+
+// Only used by ?debug=1, to see which events the extension really sends.
+async function readLastWebhookEvent() {
+  const redis = getRedis();
+  if (!redis) return null;
+
+  try {
+    return await withDeadline(redis.get(LAST_EVENT_KEY), REDIS_TIMEOUT_MS);
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+function metaFromWebhook(state) {
+  return {
+    track_name: state.track,
+    artist_name: state.artist,
+    release_name: state.album || '',
+    additional_info: state.originUrl ? { origin_url: state.originUrl } : {},
+  };
 }
 
 // Returns the track_metadata of the track being played right now, or null
@@ -465,10 +557,17 @@ async function fetchMusicBrainzCoverUrl(artist, track, album) {
 // Tries every cover source in order of reliability and returns the first
 // one that actually downloads as a valid image (as a base64 data URI).
 // `trace` collects what happened at each step (used by ?debug=1).
-async function resolveCover(meta, artist, track, album, trace = [], { startedAt = Date.now() } = {}) {
+async function resolveCover(meta, artist, track, album, trace = [], { startedAt = Date.now(), artUrl = null } = {}) {
   const link = sourceLinkFromMetadata(meta);
 
   const sources = [
+    // 0. The cover the browser extension itself read from the page (only
+    //    when the track comes from the webhook). It is exactly what the
+    //    music site shows, and needs no search at all.
+    ['webhook-art', async () => {
+      const url = artUrl ? publicHttpsUrl(artUrl) : null;
+      return url ? url.href : null;
+    }],
     // 1. The cover ListenBrainz already matched (Cover Art Archive)
     ['listenbrainz-mapping', async () => coverArtUrlFromMetadata(meta)],
     // 2. The page the track is playing from (Spotify, Bandcamp, SoundCloud...)
@@ -661,6 +760,10 @@ async function toBase64DataUri(url) {
     if (!imgResponse.ok) throw new Error(`HTTP ${imgResponse.status}`);
 
     const buffer = Buffer.from(await imgResponse.arrayBuffer());
+    // Covers taken from a music site can be huge; skip those so the SVG
+    // stays light and the next source gets its chance.
+    if (buffer.length > MAX_COVER_BYTES) throw new Error(`Image too large (${buffer.length} bytes)`);
+
     const realMimeType = detectImageMimeType(buffer);
     if (!realMimeType) throw new Error(`Response body is not a valid/complete image (${buffer.length} bytes)`);
 
