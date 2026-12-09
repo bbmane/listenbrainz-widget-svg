@@ -627,10 +627,11 @@ function lastfmCoverDataUri() {
 // is down: same look as the normal widget, but pointing to last.fm.
 function sendLastfmFallbackSvg(res, opts) {
   res.setHeader('Content-Type', 'image/svg+xml');
-  // Short cache: don't hammer a service that is struggling, but recover
-  // quickly once it's back up. Status stays 200 on purpose, because GitHub's
-  // image proxy (camo) refuses to display images served with error codes.
-  res.setHeader('Cache-Control', 's-maxage=60, stale-while-revalidate=120');
+  // Very short cache and no stale-while-revalidate: the card must disappear
+  // quickly once ListenBrainz is back, instead of being served stale.
+  // Status stays 200 on purpose, because GitHub's image proxy (camo)
+  // refuses to display images served with error codes.
+  res.setHeader('Cache-Control', 's-maxage=15');
 
   res.status(200).send(buildSvg({
     width: opts.width,
