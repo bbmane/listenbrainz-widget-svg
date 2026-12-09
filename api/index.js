@@ -6,8 +6,12 @@ const REQUEST_TIMEOUT_MS = 3000;
 // and the widget answers with what it has. Image proxies (GitHub's camo,
 // browsers) give up on slow images, which shows up as a broken image.
 const COVER_BUDGET_MS = 5000;
-// The playing-now call gets a tighter timeout because it is tried twice.
-const PLAYING_NOW_TIMEOUT_MS = 2500;
+// ListenBrainz's API can be very slow under load, so the playing-now call
+// gets a generous timeout: a slow answer is better than no answer.
+const PLAYING_NOW_TIMEOUT_MS = 8000;
+// Hard cap for the whole cover lookup, counted from the start of the request,
+// so a slow cover can never make the widget miss the platform's time limit.
+const COVER_DEADLINE_MS = 9000;
 // If ListenBrainz fails, the last track that was read successfully is shown
 // for up to this long (about one song) instead of the last.fm card.
 const STALE_MAX_AGE_MS = 3 * 60 * 1000;
@@ -67,9 +71,11 @@ export default async function handler(req, res) {
       displaySong = escapeXml(rawTrackName);
       trackUrl = pickTrackUrl(meta, username);
 
-      albumArtBase64 = await resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName, trace, {
-        startedAt,
-      });
+      const coverTimeLeft = Math.max(0, COVER_DEADLINE_MS - (Date.now() - startedAt));
+      albumArtBase64 = await Promise.race([
+        resolveCover(meta, rawArtistName, rawTrackName, rawAlbumName, trace, { startedAt }),
+        new Promise((resolve) => setTimeout(() => resolve(null), coverTimeLeft)),
+      ]);
     }
 
     // ?debug=1 shows what ListenBrainz reports and how the cover was (or
@@ -98,7 +104,10 @@ export default async function handler(req, res) {
     }
 
     res.setHeader('Content-Type', 'image/svg+xml');
-    res.setHeader('Cache-Control', 's-maxage=10, stale-while-revalidate=30');
+    // The CDN answers instantly with the previous card (up to 2 minutes old)
+    // and refreshes it in the background, so a slow ListenBrainz doesn't
+    // make the viewer wait.
+    res.setHeader('Cache-Control', 's-maxage=10, stale-while-revalidate=120');
 
     res.status(200).send(buildSvg({
       width,
@@ -124,6 +133,7 @@ export default async function handler(req, res) {
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-store');
       return res.status(200).send(JSON.stringify({
+        elapsed_ms: Date.now() - startedAt,
         error_name: err.name,
         error_message: err.message,
         error_cause: err.cause ? String(err.cause.code || err.cause.message || err.cause) : null,
@@ -190,6 +200,8 @@ async function fetchPlayingNow(username) {
       // 404 (wrong user) and 429 (rate limit) are definitive answers:
       // retrying won't help, and for 429 it would only make things worse.
       if (err.userMessage) break;
+      // After a timeout a second try would just double the wait and the load.
+      if (err.name === 'TimeoutError' || err.name === 'AbortError') break;
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
