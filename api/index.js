@@ -95,12 +95,27 @@ export default async function handler(req, res) {
       isPlaying,
     }));
   } catch (err) {
-    console.error('[Widget] Error:', err.message);
+    console.error('[Widget] Error:', err.name, err.message, err.cause || '');
 
-    // "User not found" is a configuration mistake, so it stays visible.
-    // Everything else (service down, timeout, 429, 5xx) falls back to a
-    // friendly card that points to last.fm, if a last.fm user is configured.
-    if (lastfmUser && err.userMessage !== 'User not found') {
+    // ?debug=1 shows why the widget fell into the error path, instead of
+    // hiding it behind the fallback card.
+    if (req.query.debug === '1') {
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(200).send(JSON.stringify({
+        error_name: err.name,
+        error_message: err.message,
+        error_cause: err.cause ? String(err.cause.code || err.cause.message || err.cause) : null,
+        listenbrainz_failure: !!err.upstream,
+        would_show_lastfm_fallback: !!(lastfmUser && err.upstream),
+      }, null, 2));
+    }
+
+    // Only a genuine ListenBrainz failure (down, timeout, 429, 5xx) falls
+    // back to the friendly last.fm card. Any other error (e.g. a bug in
+    // the widget itself, or a wrong username) stays visible instead of
+    // being masked by the fallback.
+    if (lastfmUser && err.upstream) {
       return sendLastfmFallbackSvg(res, {
         width,
         height,
@@ -121,6 +136,18 @@ export default async function handler(req, res) {
 // Returns the track_metadata of the track being played right now, or null
 // if the user is not playing anything.
 async function fetchPlayingNow(username) {
+  try {
+    return await fetchPlayingNowRaw(username);
+  } catch (err) {
+    // Timeouts, network errors, 429, 5xx, broken JSON from an overloaded
+    // proxy... all mean "ListenBrainz isn't answering properly". Only a
+    // 404 (wrong username) is a configuration problem rather than an outage.
+    if (err.userMessage !== 'User not found') err.upstream = true;
+    throw err;
+  }
+}
+
+async function fetchPlayingNowRaw(username) {
   const url = `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/playing-now`;
   const response = await fetch(url, withTimeout({
     headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
