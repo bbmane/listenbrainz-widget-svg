@@ -1,12 +1,12 @@
 {
-  "name": "listenbrainz-widget-svg",
-  "version": "2.0.0",
-  "description": "A serverless SVG widget that shows your currently playing track from ListenBrainz, for GitHub profile READMEs and anywhere else that accepts an image URL.",
+  "name": "nowplaying-widget-svg",
+  "version": "3.0.0",
+  "description": "A serverless SVG widget that shows the track currently playing in your browser, as reported by Web Scrobbler. For GitHub profile READMEs and anywhere else that accepts an image URL.",
   "main": "api/index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": ["listenbrainz", "lastfm", "svg", "widget", "github-readme", "vercel"],
+  "keywords": ["web-scrobbler", "now-playing", "svg", "widget", "github-readme", "vercel"],
   "author": "",
   "license": "GPL-3.0",
   "dependencies": {
