@@ -1,6 +1,5 @@
 // Receives the events Web Scrobbler sends to its "Webhook" account and keeps
-// the current track in Redis, so the widget doesn't have to wait for
-// ListenBrainz to hand it back.
+// the current track in Redis, which is where the widget reads it from.
 //
 // Set in the extension (Accounts -> Add Webhook):
 //   https://your-project.vercel.app/api/webhook?key=YOUR_SECRET
