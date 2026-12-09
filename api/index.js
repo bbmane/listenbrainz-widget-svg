@@ -644,7 +644,7 @@ function sendLastfmFallbackSvg(res, opts) {
     fontSize: opts.fontSize,
     albumArt: lastfmCoverDataUri(),
     artistName: 'Visit last.fm',
-    trackName: "ListenBrainz is down, see what I'm listening to there",
+    trackName: "See recently played tracks",
     trackUrl: escapeXml(lastfmProfileUrl(opts.lastfmUser)),
     isPlaying: false,
     title: 'Listening activity on last.fm',
